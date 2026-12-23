@@ -52,7 +52,15 @@
 
     get timeScale() {
       if (this.phase === 'hookdrop') return 0.25;
-      return this.slow > 0 ? 0.3 : 1;
+      if (this.slow > 0) return 0.3;
+      return this.phase === 'play' && this.stroke && this.atRisk() ? 0.35 : 1;
+    }
+
+    // Over the gap or about to step into it: time slows down while a line is being drawn.
+    atRisk() {
+      const h = this.hero, f = h.on;
+      if (!h.grounded) return h.vy <= 0;
+      return !!f && f.inner !== undefined && h.dir === -f.side && Math.abs(f.inner - h.x) < 45;
     }
 
     get lavaSpeed() {
@@ -91,7 +99,8 @@
 
     beginStroke(x, y) {
       if (!this.canDraw()) return false;
-      this.stroke = { pts: [], len: 0, cx: x, cy: y, x0: x, y0: y };
+      this.stroke = { pts: [], len: 0, lead: 0, cx: x, cy: y, x0: x, y0: y, home: null, live: null };
+      if (this.phase === 'play') this.stroke.home = this.nearFloorsAt(y).find((f) => x >= f.x1 && x <= f.x2 && y > f.y - 50 && y < f.y + 90) || null;
       this.addPoint(x, y);
       return true;
     }
@@ -99,8 +108,6 @@
     cancelStroke() { this.stroke = null; }
 
     blockedPoint(x, y) {
-      const h = this.hero;
-      if (this.phase !== 'hook' && Math.abs(x - h.x) < H.HALF_W && y > h.y + 8 && y < h.y + H.HEIGHT) return true;
       if (y <= this.lavaY) return true;
       const inside = (r) => x > r.x1 && x < r.x2 && y > r.y1 && y < r.y2;
       for (const f of this.nearFloorsAt(y)) {
@@ -130,8 +137,9 @@
       for (let i = 1; i <= n; i++) {
         const p = { x: sx + (dx * i) / n, y: sy + (dy * i) / n };
         s.cx = p.x; s.cy = p.y;
+        if (s.home && (p.x < s.home.x1 || p.x > s.home.x2)) s.home = null; // left the ledge it began on
         if (this.blockedPoint(p.x, p.y)) {
-          if (!s.pts.length) continue; // started inside a block or the hero: wait until it leaves
+          if (!s.pts.length || s.home) continue; // still at the block where it began: wait until it leaves
           if (s.len < L.MIN_LEN) { s.pts = []; s.len = 0; continue; }
           this.endStroke();
           return false;
@@ -140,7 +148,8 @@
         if (last) {
           const d = Math.hypot(p.x - last.x, p.y - last.y);
           if (d < 2) continue;
-          if (s.len + d > this.inkLimit()) { this.endStroke(); return false; }
+          if (s.home) s.lead += d; // the part over the first ledge is free
+          if (s.len - s.lead + d > this.inkLimit()) { this.endStroke(); return false; }
           s.len += d;
         }
         s.pts.push(p);
@@ -153,8 +162,9 @@
       this.stroke = null;
       if (!s || !this.canDraw()) return null;
       if (s.pts.length < 2 || s.len < L.MIN_LEN) return null;
-      const line = Sim.makeLine(s.pts, s.len);
-      if (line.kind === 'bridge' || line.kind === 'slide') this.snap(line, { x: s.x0, y: s.y0 });
+      const cost = s.len - s.lead > L.MIN_LEN ? s.len - s.lead : s.len;
+      const line = Sim.makeLine(s.pts, cost);
+      if (this.phase === 'play' && line.kind !== 'tramp') this.snap(line, { x: s.x0, y: s.y0 });
       line.born = this.clock;
       line.life = L.LIFE;
 
@@ -166,11 +176,12 @@
         this.hookY = y;
         this.hero.vy = -450;
         this.phase = 'hookdrop';
-      } else if (this.gold <= 0) this.ink = Math.max(0, this.ink - s.len);
+      } else if (this.gold <= 0) this.ink = Math.max(0, this.ink - cost);
 
       this.lines.push(line);
       this.lastLine = line;
-      if (this.lines.length > L.MAX_COUNT) this.lines.shift();
+      if (this.lines.length > L.MAX_COUNT) this.lines.splice(this.lines[0] === this.hero.on ? 1 : 0, 1);
+      this.catchHero(line);
       this.emit('line', { line });
       return line;
     }
@@ -202,7 +213,7 @@
       for (const q of pts) low = Math.min(low, q.y);
       const sag = Math.min(a.y, b.y) - low;
       line.sag = sag;
-      if (deg <= L.BRIDGE_DEG && sag >= Math.max(12, chord * 0.08)) {
+      if (deg <= L.BRIDGE_DEG && sag >= Math.max(20, chord * 0.12)) {
         line.kind = 'tramp';
         line.v = Math.max(L.TRAMP_MIN, Math.min(L.TRAMP_MAX, L.TRAMP_BASE + sag * L.TRAMP_PER_SAG));
       } else if (deg > L.WALL_DEG) line.kind = 'wall';
@@ -210,29 +221,85 @@
       else line.kind = 'bridge';
     }
 
-    // Pulls the ends of bridges to nearby block corners, so imprecise fingers still connect.
-    // start = where the finger went down: the stroke itself may begin later, past the hero or a block.
-    snap(line, start) {
-      const pts = line.pts;
-      const find = (p) => {
-        let best = null, bd = L.SNAP;
-        const test = (x, y) => { const d = Math.hypot(p.x - x, p.y - y); if (d < bd) { bd = d; best = { x, y }; } };
+    // Pulls the ends of a line to nearby block corners, so imprecise fingers still connect.
+    // start = where the finger went down: the stroke itself may begin later, past a block.
+    // An end hanging over a ledge is cut at its corner, otherwise the hero would walk under the line.
+    // live = the finger is still down, so only the beginning is attached.
+    snap(line, start, live) {
+      let pts = line.pts;
+      const find = (p, other) => {
+        let best = null, bd = Infinity;
+        const test = (x, y, max, f, over) => { const d = over ? Math.abs(p.y - y) : Math.hypot(p.x - x, p.y - y); if (d < max && d < bd) { bd = d; best = { x, y, f, over }; } };
         for (const f of this.nearFloorsAt(p.y)) {
-          if (f.solids.length) f.solids.forEach((r) => { test(r.x1, r.y2); test(r.x2, r.y2); });
-          else test(f.inner, f.y);
+          const out = (x) => (x - f.inner) * -f.side; // > 0 over the gap
+          if (f.solids.length) {
+            const top = f.solids[0].y2;
+            if (f.i === this.lastFloor && out(other.x) > 40 && out(p.x) <= 0 && p.y > f.y - 50 && p.y < top + 90) test(f.inner, top, Infinity, f, true);
+            else if (out(p.x) > -20 && Math.hypot(out(p.x), p.y - Math.max(f.y - 44, Math.min(top, p.y))) < L.REACH) test(f.inner, top, Infinity, f); // anywhere at the front face
+            else f.solids.forEach((r) => { test(r.x1, r.y2, L.SNAP, f); test(r.x2, r.y2, L.SNAP, f); });
+            continue;
+          }
+          // Over a dangerous ledge a hanging end may be a deliberate detour, unless the hero leaves from there.
+          const cut = out(p.x) <= 0 && out(other.x) > 40 && p.y > f.y - 50 && (!f.haz.length || f.i === this.lastFloor);
+          if (cut) test(f.inner, f.y, 90, f, true);
+          else test(f.inner, f.y, L.REACH, f);
         }
         return best;
       };
+      const first = pts[0], last = pts[pts.length - 1];
+      const sa = find(first, last) || find(start, last), sb = live ? null : find(last, first);
+      if (sa && sb && sa.f === sb.f) return;
+      const joined = !!(sa && sb);
+      if (line.kind === 'wall' && !joined) return;
+      const over = (s, p) => s && s.over && (p.x - s.x) * -s.f.side <= 0;
+      let i0 = 0, i1 = pts.length - 1;
+      while (i0 < i1 && over(sa, pts[i0])) i0++;
+      while (i1 > i0 && over(sb, pts[i1])) i1--;
+      pts = pts.slice(i0, i1 + 1);
+      if (pts.length < 2) pts = [sa || first, sb || last].map((p) => ({ x: p.x, y: p.y }));
       const a = pts[0], b = pts[pts.length - 1];
-      const sa = find(a) || find(start), sb = find(b);
-      if (sa && sb && sa.x === sb.x && sa.y === sb.y) return;
       const da = sa ? { x: sa.x - a.x, y: sa.y - a.y } : { x: 0, y: 0 };
       const db = sb ? { x: sb.x - b.x, y: sb.y - b.y } : { x: 0, y: 0 };
       const n = pts.length - 1;
       line.pts = pts.map((p, i) => ({ x: p.x + da.x + ((db.x - da.x) * i) / n, y: p.y + da.y + ((db.y - da.y) * i) / n }));
       const kind = line.kind;
       Sim.classify(line);
-      if (line.kind === 'tramp' || line.kind === 'wall') line.kind = kind;
+      // A line leaving a ledge with a kerb gets a ramp down to the ledge, or the hero could not climb onto it.
+      const ramp = (s, o) => {
+        if (!s || !s.f.solids.length || s.x !== s.f.inner || (joined ? s.f.i > o.f.i : s.f.i !== this.lastFloor)) return [];
+        const r = s.f.solids[0], k = s.f.side, x = k < 0 ? r.x1 : r.x2;
+        line.ramp = s.f;
+        return [{ x: x + k * 70, y: s.f.y }, { x: x + k * 14, y: r.y2 }];
+      };
+      line.pts = ramp(sa, sb).concat(line.pts, ramp(sb, sa).reverse());
+      if (joined) line.kind = 'bridge'; // a line between two ledges is always walkable
+      else if (line.kind === 'tramp' || line.kind === 'wall') line.kind = kind;
+    }
+
+    // The stroke in progress already carries the hero.
+    liveLine() {
+      const s = this.stroke;
+      if (!s || this.phase !== 'play' || s.pts.length < 2 || s.len < L.MIN_LEN) return null;
+      if (s.live && s.live.n === s.pts.length) return s.live.line;
+      let line = Sim.makeLine(s.pts, s.len);
+      if (line.kind !== 'tramp') this.snap(line, { x: s.x0, y: s.y0 }, true);
+      if (line.kind === 'wall') line = null;
+      else { line.live = true; if (line.kind === 'slide') line.kind = 'bridge'; }
+      s.live = { n: s.pts.length, line };
+      return line;
+    }
+
+    // Lifts the hero onto a line that has just appeared across his body.
+    catchHero(line) {
+      const h = this.hero;
+      if (!line || line.kind === 'wall' || this.phase !== 'play') return;
+      const carried = h.grounded && h.on && (h.on.pts || h.on === line.ramp);
+      if (!carried && (h.grounded || h.vy > 0)) return;
+      const y = Sim.lineTop(line, h.x, 6);
+      if (y === null || y > h.y + L.CATCH || y < h.y - (carried && h.on.pts ? L.CATCH : 0)) return;
+      h.y = y;
+      if (carried) h.on = line;
+      else h.vy = Math.min(h.vy, -1);
     }
 
     static lineTop(line, x, pad) {
@@ -258,7 +325,8 @@
         if (x > f.x1 - 8 && x < f.x2 + 8) put(f.y, { floor: f });
         for (const r of f.solids) if (x > r.x1 - 4 && x < r.x2 + 4) put(r.y2, { floor: f, solid: r });
       }
-      for (const line of this.lines) {
+      const live = this.liveLine();
+      for (const line of live ? this.lines.concat(live) : this.lines) {
         if (line.kind === 'wall') continue;
         const pts = line.pts;
         for (let i = 1; i < pts.length; i++) {
@@ -266,7 +334,9 @@
           const dx = b.x - a.x;
           if (Math.abs(dx) < 0.01 || x < Math.min(a.x, b.x) || x > Math.max(a.x, b.x)) continue;
           const slope = (b.y - a.y) / dx;
-          put(a.y + slope * (x - a.x), { line, slope });
+          const y = a.y + slope * (x - a.x);
+          // Steep parts rise under the hero within one step, so the window grows with the slope.
+          if (y >= lo && y <= hi + Math.min(20, Math.abs(slope) * 7) && (!best || y > best.y)) best = { y, line, slope };
         }
       }
       return best;
@@ -281,7 +351,10 @@
       const hits = (o) => {
         if (lo >= o.y2 || hi <= o.y1) return false;
         const edge = d > 0 ? o.x1 : o.x2;
-        return (edge - (x + d * r)) * d >= -0.5 && (edge - (nx + d * r)) * d < 0;
+        if ((edge - (x + d * r)) * d < -0.5 || (edge - (nx + d * r)) * d >= 0) return false;
+        // The line underfoot leads over this corner: keep climbing.
+        const top = h.grounded && h.on && h.on.pts ? Sim.lineTop(h.on, edge, 4) : null;
+        return top === null || top < o.y2 - H.STEP_UP;
       };
       for (const f of floors) {
         if (h.vy <= 0 && hits(this.ledgeAt(f))) return true;
@@ -300,7 +373,7 @@
     }
 
     touch(line) {
-      if (line.used) return;
+      if (line.used || line.live) return;
       line.used = true;
       if (line.len < L.SHORT) {
         this.combo++;
@@ -343,6 +416,7 @@
       if (h.knock > 0) h.knock -= dt;
 
       this.stepLava(dt);
+      this.catchHero(this.liveLine());
       this.moveHero(dt);
       this.collide();
     }
@@ -364,7 +438,7 @@
     }
 
     ageLines(dt) {
-      for (const l of this.lines) l.life -= dt;
+      for (const l of this.lines) if (l !== this.hero.on) l.life -= dt; // never vanishes under the hero's feet
       this.lines = this.lines.filter((l) => l.life > 0);
     }
 
@@ -397,7 +471,7 @@
           this.touch(s.line);
           if (s.line.kind === 'tramp') { h.x = nx; h.y = s.y; this.bounce(s.line); return; }
           const up = s.slope * h.dir;
-          const lim = s.line.kind === 'slide' ? 0.6 : 1.6;
+          const lim = s.line.kind === 'slide' ? 0.6 : 5;
           if (up > lim) { this.turn(); return; } // too steep: slide back down
         }
         h.x = nx; h.y = s.y;

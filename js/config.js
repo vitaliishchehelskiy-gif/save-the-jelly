@@ -15,7 +15,7 @@
     LINE: {
       MAX_LEN: 350, MIN_LEN: 25, MAX_COUNT: 3, LIFE: 4, BLINK: 1,
       BRIDGE_DEG: 47, WALL_DEG: 60, // 45 deg from the design doc + 2 deg of hand tolerance
-      SNAP: 42, SHORT: 150,
+      SNAP: 42, REACH: 72, CATCH: 64, SHORT: 150, // REACH = pull to a free ledge corner, CATCH = lift onto a fresh line
       TRAMP_BASE: 880, TRAMP_PER_SAG: 6, TRAMP_MIN: 900, TRAMP_MAX: 1300
     },
 
