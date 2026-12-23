@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Save the Jelly</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="css/style.css">
+  <!-- The Playables SDK must be loaded before any game code -->
+  <script src="https://www.youtube.com/game_api/v1"></script>
+</head>
+<body>
+  <canvas id="game"></canvas>
+
+  <div id="hud" hidden>
+    <div class="hud-left">
+      <div id="height">0</div>
+      <div id="toRecord"></div>
+      <div id="lives"></div>
+    </div>
+    <div class="hud-mid">
+      <div id="ink"><i></i><b id="inkLabel"></b></div>
+      <div id="combo"></div>
+    </div>
+    <button id="pauseBtn" type="button"><span></span><span></span></button>
+  </div>
+
+  <div id="toast" role="status"></div>
+  <div id="overlay" hidden><div id="panel" role="dialog" aria-modal="true"></div></div>
+
+  <script src="js/config.js"></script>
+  <script src="js/i18n.js"></script>
+  <script src="js/sdk.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/level.js"></script>
+  <script src="js/sim.js"></script>
+  <script src="js/render.js"></script>
+  <script src="js/render3d.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/main.js"></script>
+</body>
+</html>
